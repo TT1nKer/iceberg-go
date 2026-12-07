@@ -20,6 +20,7 @@ package table
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -45,7 +46,16 @@ func seqDeleteManifest(path string, seq int64) iceberg.ManifestFile {
 		Build()
 }
 
-func TestLimitDataManifestsAboveDeletes(t *testing.T) {
+func manifestFilePaths(manifests []iceberg.ManifestFile) []string {
+	paths := make([]string, len(manifests))
+	for i, m := range manifests {
+		paths[i] = m.FilePath()
+	}
+
+	return paths
+}
+
+func TestSequenceBoundedManifests(t *testing.T) {
 	// The manifest list from the report in apache/iceberg-go#2756: appends at
 	// sequence numbers 1, 3 and 4 with 16 rows each, and a position delete
 	// committed at sequence number 2.
@@ -55,167 +65,150 @@ func TestLimitDataManifestsAboveDeletes(t *testing.T) {
 		seqDataManifest("data-1", 1, 1, 16),
 		seqDeleteManifest("delete-2", 2),
 	}
+	// A merge-on-read MERGE writes its data and delete manifests at the same
+	// sequence number, so every commit after the first carries both.
+	mergeStream := []iceberg.ManifestFile{
+		seqDataManifest("data-3", 3, 3, 16),
+		seqDeleteManifest("delete-3", 3),
+		seqDataManifest("data-2", 2, 2, 16),
+		seqDeleteManifest("delete-2", 2),
+		seqDataManifest("data-1", 1, 1, 16),
+	}
 
 	tests := []struct {
-		name        string
-		manifests   []iceberg.ManifestFile
-		limit       int64
-		wantPaths   []string
-		wantLimited bool
+		name      string
+		manifests []iceberg.ManifestFile
+		limit     int64
+		want      []string // nil means no candidate
 	}{
+		{name: "newest data above every delete", manifests: appendsAfterDelete, limit: 10, want: []string{"data-4"}},
+		{name: "two newest data manifests", manifests: appendsAfterDelete, limit: 24, want: []string{"data-4", "data-3"}},
+		{name: "prefix needs every manifest", manifests: appendsAfterDelete, limit: 40},
 		{
-			name:        "first data manifest is newer than every delete",
-			manifests:   appendsAfterDelete,
-			limit:       10,
-			wantPaths:   []string{"data-4"},
-			wantLimited: true,
+			name: "merge stream keeps the same-commit delete manifest", manifests: mergeStream, limit: 10,
+			want: []string{"data-3", "delete-3"},
 		},
 		{
-			name:        "cumulative newer data manifests reach limit",
-			manifests:   appendsAfterDelete,
-			limit:       24,
-			wantPaths:   []string{"data-4", "data-3"},
-			wantLimited: true,
+			name: "merge stream two commits", manifests: mergeStream, limit: 20,
+			want: []string{"data-3", "data-2", "delete-3", "delete-2"},
 		},
 		{
-			name:        "prefix reaches data older than a delete",
-			manifests:   appendsAfterDelete,
-			limit:       40,
-			wantPaths:   []string{"data-4", "data-3", "data-1", "delete-2"},
-			wantLimited: false,
-		},
-		{
-			name: "every data manifest is needed but deletes still cannot apply",
+			name: "list order does not matter",
 			manifests: []iceberg.ManifestFile{
-				seqDataManifest("data-4", 4, 4, 16),
-				seqDataManifest("data-3", 3, 3, 16),
-				seqDeleteManifest("delete-2", 2),
-			},
-			limit:       32,
-			wantPaths:   []string{"data-4", "data-3"},
-			wantLimited: true,
-		},
-		{
-			name: "delete manifest listed before data manifests",
-			manifests: []iceberg.ManifestFile{
-				seqDeleteManifest("delete-2", 2),
-				seqDataManifest("data-4", 4, 4, 16),
-				seqDataManifest("data-3", 3, 3, 16),
-			},
-			limit:       10,
-			wantPaths:   []string{"data-4"},
-			wantLimited: true,
-		},
-		{
-			name: "position delete in the same commit as the data",
-			manifests: []iceberg.ManifestFile{
-				seqDataManifest("data-2", 2, 2, 16),
 				seqDataManifest("data-1", 1, 1, 16),
 				seqDeleteManifest("delete-2", 2),
+				seqDataManifest("data-3", 3, 3, 16),
+				seqDataManifest("data-4", 4, 4, 16),
 			},
-			limit:       10,
-			wantPaths:   []string{"data-2", "data-1", "delete-2"},
-			wantLimited: false,
+			limit: 10, want: []string{"data-4"},
 		},
 		{
-			name: "rewritten manifest carries data older than a delete",
+			name: "rewritten manifest with old data pulls in every delete",
 			manifests: []iceberg.ManifestFile{
 				seqDataManifest("data-5", 5, 1, 16),
 				seqDeleteManifest("delete-2", 2),
 			},
-			limit:       10,
-			wantPaths:   []string{"data-5", "delete-2"},
-			wantLimited: false,
-		},
-		{
-			name: "newest delete manifest decides",
-			manifests: []iceberg.ManifestFile{
-				seqDataManifest("data-5", 5, 5, 8),
-				seqDataManifest("data-4", 4, 4, 8),
-				seqDeleteManifest("delete-2", 2),
-				seqDeleteManifest("delete-4", 4),
-			},
-			limit:       8,
-			wantPaths:   []string{"data-5"},
-			wantLimited: true,
-		},
-		{
-			name: "newest delete manifest blocks a later data manifest",
-			manifests: []iceberg.ManifestFile{
-				seqDataManifest("data-5", 5, 5, 8),
-				seqDataManifest("data-4", 4, 4, 8),
-				seqDeleteManifest("delete-2", 2),
-				seqDeleteManifest("delete-4", 4),
-			},
-			limit: 12,
-			wantPaths: []string{
-				"data-5", "data-4", "delete-2", "delete-4",
-			},
-			wantLimited: false,
+			limit: 10,
 		},
 		{
 			name: "data manifests cannot reach limit",
 			manifests: []iceberg.ManifestFile{
 				seqDataManifest("data-4", 4, 4, 5),
 				seqDataManifest("data-3", 3, 3, 5),
+				seqDataManifest("data-1", 1, 1, 5),
 				seqDeleteManifest("delete-2", 2),
 			},
-			limit:       20,
-			wantPaths:   []string{"data-4", "data-3", "delete-2"},
-			wantLimited: false,
+			limit: 20,
 		},
 		{
-			name: "unknown row count falls back",
+			name: "unknown row count",
 			manifests: []iceberg.ManifestFile{
 				seqDataManifest("data-4", 4, 4, -1),
 				seqDataManifest("data-3", 3, 3, 16),
 				seqDeleteManifest("delete-2", 2),
 			},
-			limit:       10,
-			wantPaths:   []string{"data-4", "data-3", "delete-2"},
-			wantLimited: false,
+			limit: 10,
 		},
 		{
-			name: "unknown delete sequence number falls back",
-			manifests: []iceberg.ManifestFile{
-				seqDataManifest("data-4", 4, 4, 16),
-				seqDataManifest("data-3", 3, 3, 16),
-				seqDeleteManifest("delete-unknown", -1),
-			},
-			limit:       10,
-			wantPaths:   []string{"data-4", "data-3", "delete-unknown"},
-			wantLimited: false,
-		},
-		{
-			name: "unknown data sequence number falls back",
+			name: "unknown data sequence number",
 			manifests: []iceberg.ManifestFile{
 				seqDataManifest("data-unknown", -1, -1, 16),
 				seqDataManifest("data-3", 3, 3, 16),
 				seqDeleteManifest("delete-2", 2),
 			},
-			limit:       10,
-			wantPaths:   []string{"data-unknown", "data-3", "delete-2"},
-			wantLimited: false,
+			limit: 10,
+			want:  []string{"data-3"},
 		},
 		{
-			name:        "zero limit does not narrow",
-			manifests:   appendsAfterDelete,
-			limit:       0,
-			wantPaths:   []string{"data-4", "data-3", "data-1", "delete-2"},
-			wantLimited: false,
+			name: "unknown delete sequence number is kept",
+			manifests: []iceberg.ManifestFile{
+				seqDataManifest("data-4", 4, 4, 16),
+				seqDataManifest("data-3", 3, 3, 16),
+				seqDeleteManifest("delete-unknown", -1),
+			},
+			limit: 10,
+			want:  []string{"data-4", "delete-unknown"},
 		},
+		{name: "zero limit", manifests: appendsAfterDelete, limit: 0},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, limited := limitDataManifestsAboveDeletes(tt.manifests, tt.limit)
-			require.Equal(t, tt.wantLimited, limited)
-			require.Len(t, got, len(tt.wantPaths))
-			for i, path := range tt.wantPaths {
-				assert.Equal(t, path, got[i].FilePath())
+			got, ok := sequenceBoundedManifests(tt.manifests, tt.limit)
+			if tt.want == nil {
+				assert.False(t, ok)
+
+				return
 			}
+			require.True(t, ok)
+			assert.Equal(t, tt.want, manifestFilePaths(got))
 		})
 	}
+
+	t.Run("prefix cap", func(t *testing.T) {
+		manifests := []iceberg.ManifestFile{seqDeleteManifest("delete-1", 1)}
+		for i := range maxSequenceBoundedPrefix + 1 {
+			seq := int64(i + 2)
+			manifests = append(manifests, seqDataManifest(fmt.Sprintf("data-%d", seq), seq, seq, 1))
+		}
+		_, ok := sequenceBoundedManifests(manifests, maxSequenceBoundedPrefix+1)
+		assert.False(t, ok)
+		got, ok := sequenceBoundedManifests(manifests, maxSequenceBoundedPrefix)
+		require.True(t, ok)
+		assert.Len(t, got, maxSequenceBoundedPrefix)
+	})
+}
+
+func countedFile(t *testing.T, path string, content iceberg.ManifestEntryContent, format iceberg.FileFormat, rows int64) iceberg.DataFile {
+	t.Helper()
+	b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, content, path, format, nil, nil, nil, rows, 1024)
+	require.NoError(t, err)
+
+	return b.Build()
+}
+
+func TestLiveRowsLowerBound(t *testing.T) {
+	data := func(path string, rows int64) iceberg.DataFile {
+		return countedFile(t, path, iceberg.EntryContentData, iceberg.ParquetFile, rows)
+	}
+	pos := countedFile(t, "pos.parquet", iceberg.EntryContentPosDeletes, iceberg.ParquetFile, 3)
+	dv := countedFile(t, "dv.puffin", iceberg.EntryContentPosDeletes, iceberg.PuffinFile, 2)
+	eq := countedFile(t, "eq.parquet", iceberg.EntryContentEqDeletes, iceberg.ParquetFile, 1)
+	big := countedFile(t, "big.parquet", iceberg.EntryContentPosDeletes, iceberg.ParquetFile, 50)
+
+	split := data("split.parquet", 10)
+	tasks := []FileScanTask{
+		{File: data("plain.parquet", 10)},
+		{File: data("pos.parquet", 10), DeleteFiles: []iceberg.DataFile{pos}},
+		{File: data("dv.parquet", 10), DeletionVectorFiles: []iceberg.DataFile{dv}},
+		{File: data("eq.parquet", 10), EqualityDeleteFiles: []iceberg.DataFile{eq}},
+		{File: data("emptied.parquet", 10), DeleteFiles: []iceberg.DataFile{big}},
+		{File: split, Start: 0, Length: 512},
+		{File: split, Start: 512, Length: 512},
+	}
+	// 10 + (10-3) + (10-2) + 0 + 0 + 10, with the split file counted once.
+	assert.Equal(t, int64(35), liveRowsLowerBound(tasks))
+	assert.Zero(t, liveRowsLowerBound(nil))
 }
 
 // rowLimitDeleteFixture is a v2 table whose snapshot lists the given data and
@@ -237,6 +230,7 @@ type fixtureDeleteManifest struct {
 	name       string
 	seq        int64
 	targetData string
+	rows       int64 // deleted rows; 0 means 1
 }
 
 func newRowLimitDeleteFixture(
@@ -273,16 +267,17 @@ func newRowLimitDeleteFixture(
 		lastSeq = max(lastSeq, m.seq)
 	}
 	for _, m := range deleteManifests {
+		rows := max(m.rows, 1)
 		df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes,
 			tableLocation+"/data/"+m.name+".parquet", iceberg.ParquetFile,
-			nil, nil, nil, 1, 512)
+			nil, nil, nil, rows, 512)
 		require.NoError(t, err)
 		deleteFile := df.ReferencedDataFile(tableLocation + "/data/" + m.targetData + ".parquet").Build()
 		entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, nil, deleteFile).
 			DataSequenceNumber(m.seq).
 			Build()
 		manifests = append(manifests, writeFixtureManifest(t, fs, spec, schema, snapshotID,
-			tableLocation+"/metadata/"+m.name+".avro", iceberg.ManifestContentDeletes, m.seq, 1, entry))
+			tableLocation+"/metadata/"+m.name+".avro", iceberg.ManifestContentDeletes, m.seq, rows, entry))
 		lastSeq = max(lastSeq, m.seq)
 	}
 
@@ -409,7 +404,7 @@ func TestPlanFilesLocalRowLimitSkipsInapplicableDeleteManifests(t *testing.T) {
 
 func TestPlanFilesLocalRowLimitKeepsSameCommitPositionDeletes(t *testing.T) {
 	// A position delete committed with the data it removes shares that data's
-	// sequence number and still applies, so planning must read it.
+	// sequence number and still applies, so planning must read and attach it.
 	f := newRowLimitDeleteFixture(t,
 		[]fixtureDataManifest{
 			{name: "data-2", seq: 2, rows: 16},
@@ -419,7 +414,67 @@ func TestPlanFilesLocalRowLimitKeepsSameCommitPositionDeletes(t *testing.T) {
 	)
 
 	tasks := f.planWithLimit(t, 10)
-	counts := taskDeleteCounts(tasks)
-	assert.Equal(t, 1, counts["mem://row-limit-deletes/data/data-2.parquet"])
+	assert.Equal(t, map[string]int{"mem://row-limit-deletes/data/data-2.parquet": 1}, taskDeleteCounts(tasks))
 	assert.Equal(t, 1, f.fs.openCount[f.manifestPath("delete-2")])
+	assert.Zero(t, f.fs.openCount[f.manifestPath("data-1")])
+}
+
+func TestPlanFilesLocalRowLimitOnMergeStream(t *testing.T) {
+	// Three MERGE-like commits: each writes a data manifest and a delete
+	// manifest at the same sequence number, deleting from older data.
+	f := newRowLimitDeleteFixture(t,
+		[]fixtureDataManifest{
+			{name: "data-3", seq: 3, rows: 16},
+			{name: "data-2", seq: 2, rows: 16},
+			{name: "data-1", seq: 1, rows: 16},
+		},
+		[]fixtureDeleteManifest{
+			{name: "delete-3", seq: 3, targetData: "data-2"},
+			{name: "delete-2", seq: 2, targetData: "data-1"},
+		},
+	)
+	data := func(name string) string { return "mem://row-limit-deletes/data/" + name + ".parquet" }
+
+	t.Run("newest commit only", func(t *testing.T) {
+		tasks := f.planWithLimit(t, 10)
+		assert.Equal(t, map[string]int{data("data-3"): 0}, taskDeleteCounts(tasks))
+		assert.Equal(t, 1, f.fs.openCount[f.manifestPath("data-3")])
+		assert.Equal(t, 1, f.fs.openCount[f.manifestPath("delete-3")])
+		assert.Zero(t, f.fs.openCount[f.manifestPath("data-2")])
+		assert.Zero(t, f.fs.openCount[f.manifestPath("data-1")])
+		assert.Zero(t, f.fs.openCount[f.manifestPath("delete-2")])
+	})
+
+	t.Run("two newest commits", func(t *testing.T) {
+		tasks := f.planWithLimit(t, 20)
+		assert.Equal(t, map[string]int{data("data-3"): 0, data("data-2"): 1}, taskDeleteCounts(tasks))
+		assert.Zero(t, f.fs.openCount[f.manifestPath("data-1")])
+		// delete-2 shares data-2's sequence number, so it may apply and is read.
+		assert.Equal(t, 1, f.fs.openCount[f.manifestPath("delete-2")])
+	})
+}
+
+func TestPlanFilesLocalRowLimitFallsBackWhenDeletesMayEmptyThePrefix(t *testing.T) {
+	// The newest data file has 16 rows, but a same-commit delete file with 10
+	// rows may remove up to 10 of them: 6 live rows are guaranteed, fewer than
+	// the limit, so planning must cover the whole snapshot.
+	f := newRowLimitDeleteFixture(t,
+		[]fixtureDataManifest{
+			{name: "data-2", seq: 2, rows: 16},
+			{name: "data-1", seq: 1, rows: 16},
+		},
+		[]fixtureDeleteManifest{{name: "delete-2", seq: 2, targetData: "data-2", rows: 10}},
+	)
+
+	tasks := f.planWithLimit(t, 10)
+	assert.Equal(t, map[string]int{
+		"mem://row-limit-deletes/data/data-2.parquet": 1,
+		"mem://row-limit-deletes/data/data-1.parquet": 0,
+	}, taskDeleteCounts(tasks))
+	assert.Equal(t, 1, f.fs.openCount[f.manifestPath("data-1")])
+
+	// A limit the guaranteed rows cover still takes the short path.
+	tasks = f.planWithLimit(t, 6)
+	assert.Equal(t, map[string]int{"mem://row-limit-deletes/data/data-2.parquet": 1}, taskDeleteCounts(tasks))
+	assert.Zero(t, f.fs.openCount[f.manifestPath("data-1")])
 }
